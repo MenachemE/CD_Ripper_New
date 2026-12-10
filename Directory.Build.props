@@ -1,0 +1,15 @@
+<Project>
+  <PropertyGroup>
+    <Version>2.1.0</Version>
+    <Company>CD Ripper Contributors</Company>
+    <Product>CD Ripper</Product>
+    <Authors>CD Ripper Contributors</Authors>
+    <Copyright>Copyright © 2026 CD Ripper Contributors</Copyright>
+    <RepositoryUrl>https://github.com/MenachemE/CD-Ripper</RepositoryUrl>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Deterministic>true</Deterministic>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+  </PropertyGroup>
+</Project>
