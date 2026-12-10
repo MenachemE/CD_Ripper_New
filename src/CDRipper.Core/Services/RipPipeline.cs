@@ -3,17 +3,9 @@ using CDRipper.Models;
 
 namespace CDRipper.Services;
 
-public sealed record RipResult(
-    string LocalFolder,
-    string? ExportedTo,
-    IReadOnlyList<string> Files,
-    string? HiddenTrackFile,
-    AccurateRipResult? AccurateRip,
-    RipStats Stats,
-    IReadOnlyDictionary<int, string> TrackVerification,
-    string Summary);
+public sealed record RipResult(string LocalFolder, string? ExportedTo, IReadOnlyList<string> Files, string? HiddenTrackFile, AccurateRipResult? AccurateRip, RipStats Stats, IReadOnlyDictionary<int, string> TrackVerification, string Summary);
 
-/// <summary>Runs a complete rip: read → verify → encode → log → export. UI-independent.</summary>
+/// <summary>Runs a complete rip: read, verify, encode, log and export.</summary>
 public sealed class RipPipeline
 {
     private readonly CdDriveService _drive;
@@ -31,43 +23,55 @@ public sealed class RipPipeline
 
     public static string? Validate(DiscInfo? disc, AlbumMetadata album, AppSettings settings)
     {
-        if (disc is null) return "Read the inserted audio CD first.";
-        if (string.IsNullOrWhiteSpace(album.Artist) || string.IsNullOrWhiteSpace(album.Album)) return "Artist and album are required. Review the album details first.";
-        if (album.Tracks.Count != disc.Tracks.Count) return $"The disc has {disc.Tracks.Count} tracks but the track list has {album.Tracks.Count}. Read the disc again.";
-        if (string.IsNullOrWhiteSpace(settings.LocalStagingFolder)) return "Choose a local staging folder in Settings.";
+        if (disc is null) return "No audio CD has been read. Insert a disc, choose the correct drive, and click Read disc before Start rip.";
+        if (disc.Tracks.Count == 0) return "The selected disc has no audio tracks. Insert an audio CD and click Read disc again.";
+        if (string.IsNullOrWhiteSpace(album.Artist)) return "Album artist is empty. Enter an artist in Album details before starting the rip.";
+        if (string.IsNullOrWhiteSpace(album.Album)) return "Album name is empty. Enter an album name in Album details before starting the rip.";
+        if (album.Tracks.Count != disc.Tracks.Count) return $"Track list mismatch: the CD contains {disc.Tracks.Count} audio tracks but the album has {album.Tracks.Count}. Click Read disc to reload the tracks.";
+        if (album.Tracks.Any(t => t.Number < 1 || t.Number > disc.Tracks.Count) || album.Tracks.Select(t => t.Number).Distinct().Count() != disc.Tracks.Count)
+            return "The track numbers are missing, duplicated or out of range. Click Read disc to rebuild the track list.";
+        if (string.IsNullOrWhiteSpace(settings.LocalStagingFolder)) return "No local staging folder is configured. Open Settings > Ripping, choose a local staging folder and save settings.";
+        try
+        {
+            var folder = Path.GetFullPath(settings.LocalStagingFolder);
+            Directory.CreateDirectory(folder);
+            var probe = Path.Combine(folder, ".cdripper-write-test-" + Guid.NewGuid().ToString("N"));
+            using (File.Create(probe)) { }
+            File.Delete(probe);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return $"Cannot write to the local staging folder '{settings.LocalStagingFolder}': {ex.Message}. Choose a writable local folder in Settings.";
+        }
         try { EncoderService.ResolveEncoder(settings.OutputFormat, settings); }
-        catch (FileNotFoundException ex) { return ex.Message; }
+        catch (FileNotFoundException ex) { return $"Audio encoder unavailable: {ex.Message} Check the output format and encoder path in Settings > Ripping."; }
+        catch (InvalidOperationException ex) { return $"Audio encoder configuration is invalid: {ex.Message} Check Settings > Ripping."; }
         return null;
     }
 
     public async Task<RipResult> RunAsync(DiscInfo disc, AlbumMetadata album, AppSettings settings, IProgress<RipProgress>? progress, Action<string>? stage, CancellationToken ct)
     {
         if (Validate(disc, album, settings) is { } problem) throw new InvalidOperationException(problem);
-
         var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
         var albumFolder = Path.Combine(settings.LocalStagingFolder, PathSafety.Segment(album.Artist), PathSafety.Segment(album.Album) + " - " + stamp);
         var raw = Path.Combine(albumFolder, ".raw");
         Directory.CreateDirectory(albumFolder);
         var format = EncoderService.NormalizeFormat(settings.OutputFormat);
-
         var options = new RipOptions(settings.DriveReadOffset, settings.SecureMode, settings.SecureMode && settings.UseC2);
         stage?.Invoke("Reading audio from the CD…");
         var rip = await _drive.RipToWaveAsync(disc, raw, options, progress, ct);
-
         string? hiddenWave = null;
         if (settings.RipHiddenTrack && disc.HasHiddenTrack)
         {
             stage?.Invoke("Reading the hidden track before track 1…");
             hiddenWave = await _drive.RipHiddenTrackAsync(disc, raw, options, rip.Stats, progress, ct);
         }
-
         AccurateRipResult? accurateRip = null;
         if (settings.VerifyAccurateRip)
         {
             stage?.Invoke("Checking the rip against AccurateRip…");
             accurateRip = await _accurateRip.VerifyAsync(disc, rip.Files, ct);
         }
-
         stage?.Invoke($"Encoding to {format}…");
         var outputs = await _encoder.EncodeAsync(rip.Files, album, albumFolder, settings, progress, ct);
         string? hiddenOutput = null;
@@ -77,7 +81,6 @@ public sealed class RipPipeline
             hiddenOutput = await _encoder.EncodeTrackAsync(hiddenWave, album, hidden, disc.Tracks.Count, albumFolder, settings, outputs.ToList(), ct);
         }
         try { Directory.Delete(raw, true); } catch (IOException) { }
-
         if (File.Exists(album.CoverPath))
         {
             var extension = Path.GetExtension(album.CoverPath).ToLowerInvariant();
@@ -87,7 +90,6 @@ public sealed class RipPipeline
         RipLogWriter.WriteLog(albumFolder, disc, album, options, rip.Stats, accurateRip, outputs, format, hiddenOutput);
         RipLogWriter.WriteCue(albumFolder, album, outputs, hiddenOutput);
         await File.WriteAllTextAsync(Path.Combine(albumFolder, "album.json"), JsonSerializer.Serialize(album, new JsonSerializerOptions { WriteIndented = true }), ct);
-
         string? exported = null;
         if (settings.DestinationKind != DestinationKinds.None)
         {
@@ -98,7 +100,6 @@ public sealed class RipPipeline
                 try { Directory.Delete(albumFolder, true); } catch (IOException) { }
             }
         }
-
         var verification = BuildTrackVerification(disc, accurateRip, rip.Stats, settings.SecureMode);
         var summary = accurateRip?.Message ?? "AccurateRip verification is turned off.";
         if (rip.Stats.TotalSuspectSectors > 0) summary += $" {rip.Stats.TotalSuspectSectors} sectors could not be read consistently; see rip.log.";
