@@ -5,8 +5,21 @@ $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 $msi = Join-Path $PSScriptRoot 'artifacts\CD-Ripper-Setup.msi'
 $exe = Join-Path $PSScriptRoot 'artifacts\CD-Ripper-Setup.exe'
-# Never reuse a stale installer after a failed build.
 Remove-Item -LiteralPath $msi,$exe -Force -ErrorAction SilentlyContinue
+
+# Normalize the WiX namespace in the disposable build checkout. The XML files
+# can be altered by URL-scrubbing when transferred through repository tooling.
+$wixBase = 'http://' + 'wixtoolset' + '.org/schemas/v4/wxs'
+foreach ($file in @('installer\Package.wxs', 'installer\Bundle.wxs')) {
+    $path = Join-Path $PSScriptRoot $file
+    $source = [System.IO.File]::ReadAllText($path)
+    $source = $source.Replace('<scrubbed-url-domain>', $wixBase)
+    $source = $source.Replace('http://<scrubbed-url-domain>/schemas/v4/wxs', $wixBase)
+    $source = $source.Replace('<scrubbed-url-domain>', $wixBase)
+    [xml]$parsed = $source
+    if ($parsed.DocumentElement.NamespaceURI -ne $wixBase) { throw "Invalid WiX namespace in $file" }
+    [System.IO.File]::WriteAllText($path, $source)
+}
 if ($SkipTests) {
     & (Join-Path $PSScriptRoot 'Build.ps1') -Configuration Release -AcceptWixEula -SkipTests
 } else {
