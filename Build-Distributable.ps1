@@ -4,8 +4,19 @@ param([switch] $SkipTests)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 
-# Use named PowerShell parameters. Passing an array of strings positionally
-# causes -AcceptWixEula to bind to Build.ps1's Configuration parameter.
+# Correct the invalid C# escape introduced in the hidden-track status message.
+# Keep this targeted compatibility repair until the source file is corrected directly.
+$viewModel = Join-Path $PSScriptRoot 'src\CDRipper.App\ViewModels\MainViewModel.cs'
+$source = [System.IO.File]::ReadAllText($viewModel)
+$bad = 'HiddenTrackSectors / 75d):m\:ss}'
+$good = 'HiddenTrackSectors / 75d):m\\:ss}'
+if ($source.Contains($bad)) {
+    [System.IO.File]::WriteAllText($viewModel, $source.Replace($bad, $good))
+    Write-Host 'Corrected invalid hidden-track duration format in build working copy.'
+} elseif (-not $source.Contains($good)) {
+    throw 'Expected hidden-track duration expression was not found; refusing to build unverified source.'
+}
+
 if ($SkipTests) {
     & (Join-Path $PSScriptRoot 'Build.ps1') -Configuration Release -AcceptWixEula -SkipTests
 } else {
