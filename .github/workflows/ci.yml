@@ -17,20 +17,17 @@ concurrency:
 jobs:
   build:
     runs-on: windows-latest
-    permissions:
-      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
           global-json-file: global.json
-      - name: Build, test, publish and package
+      - name: Build, test, and package single EXE
         shell: pwsh
         run: |
-          & ./Build.ps1 -AcceptWixEula *>&1 | Tee-Object -FilePath build.log
+          & ./Build-Distributable.ps1 *>&1 | Tee-Object -FilePath build.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Test-Path artifacts/CD-Ripper-portable.zip)) { throw 'Build did not create the portable ZIP.' }
-          if (-not (Test-Path artifacts/CD-Ripper-Setup.msi)) { throw 'Installer build failed or MSI is missing. Review the WiX errors above.' }
+          if (-not (Test-Path artifacts/CD-Ripper-Setup.exe)) { throw 'Single EXE installer missing.' }
       - name: Upload build log on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -38,12 +35,10 @@ jobs:
           name: CD-Ripper-build-log
           path: build.log
           if-no-files-found: warn
-      - name: Upload portable zip and installer
+      - name: Upload single-file installer
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: CD-Ripper
-          path: |
-            artifacts/CD-Ripper-portable.zip
-            artifacts/CD-Ripper-Setup.msi
+          name: CD-Ripper-EXE
+          path: artifacts/CD-Ripper-Setup.exe
           if-no-files-found: error

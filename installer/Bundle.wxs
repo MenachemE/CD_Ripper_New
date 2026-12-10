@@ -1,0 +1,10 @@
+<Wix xmlns="http://<scrubbed-url-domain>/schemas/v4/wxs" xmlns:bal="http://<scrubbed-url-domain>/schemas/v4/wxs/bal">
+  <Bundle Name="CD Ripper" Manufacturer="CD Ripper" Version="$(var.ProductVersion)" UpgradeCode="A8DDA690-37B9-4F3D-AC63-9BE2B4BA8E49" IconSourceFile="../src/CDRipper.App/Assets/app.ico">
+    <BootstrapperApplication>
+      <bal:WixStandardBootstrapperApplication Theme="standard" />
+    </BootstrapperApplication>
+    <Chain>
+      <MsiPackage SourceFile="$(var.MsiPath)" Compressed="yes" Vital="yes" />
+    </Chain>
+  </Bundle>
+</Wix>
