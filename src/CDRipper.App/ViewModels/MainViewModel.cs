@@ -215,7 +215,7 @@ public sealed class MainViewModel : ObservableBase
                 : "No MusicBrainz match. Using the AI cover reading; please review.";
         }
         if (_disc.HasHiddenTrack)
-            DiscStatus += $" There are {TimeSpan.FromSeconds(_disc.HiddenTrackSectors / 75d):m\:ss} of hidden audio before track 1" +
+            DiscStatus += $" There are {TimeSpan.FromSeconds(_disc.HiddenTrackSectors / 75d).ToString(@"m\:ss")} of hidden audio before track 1" +
                           (Settings.RipHiddenTrack ? "; it will be saved as track 00." : " (turned off in Settings).");
         ApplyMergedMetadata();
         OnPropertyChanged(nameof(HeroEyebrow));
