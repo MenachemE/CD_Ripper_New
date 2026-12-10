@@ -3,10 +3,10 @@
     <OutputType>Bundle</OutputType>
     <OutputName>CD-Ripper-Setup</OutputName>
     <InstallerPlatform>x64</InstallerPlatform>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <ProductVersion Condition="'$(ProductVersion)' == ''">2.1.0</ProductVersion>
     <MsiPath Condition="'$(MsiPath)' == ''">$(MSBuildThisFileDirectory)..\artifacts\CD-Ripper-Setup.msi</MsiPath>
     <DefineConstants>ProductVersion=$(ProductVersion);MsiPath=$(MsiPath)</DefineConstants>
-    <DefaultItemExcludes>$(DefaultItemExcludes);Package.wxs</DefaultItemExcludes>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Bundle.wxs" />
