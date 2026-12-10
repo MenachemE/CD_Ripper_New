@@ -19,44 +19,31 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: read
-      pull-requests: write
-    env:
-      CI: "true"
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-dotnet@v6
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
         with:
           global-json-file: global.json
-
       - name: Build, test, publish and package
         shell: pwsh
         run: |
-          ./Build.ps1 -AcceptWixEula 2>&1 | Tee-Object -FilePath build.log
-          exit $LASTEXITCODE
-
-      - name: Report failure on the pull request
-        if: failure() && github.event_name == 'pull_request'
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $lines = @()
-          if (Test-Path build.log) {
-            $lines = Get-Content build.log | Where-Object { $_ -match '(error|FAIL|BUILD FAILED|Unhandled)' -and $_ -notmatch 'warning' } | Select-Object -Unique -First 60
-          }
-          if ($lines.Count -eq 0) { $lines = @('No error lines captured; see the workflow log.') }
-          $fence = '```'
-          $body = "### CI failure (run ${{ github.run_id }})`n$fence`n" + ($lines -join "`n") + "`n$fence"
-          Set-Content -Path comment.md -Value $body
-          gh pr comment ${{ github.event.pull_request.number }} --repo ${{ github.repository }} --body-file comment.md
-
+          & ./Build.ps1 -AcceptWixEula *>&1 | Tee-Object -FilePath build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path artifacts/CD-Ripper-portable.zip)) { throw 'Build did not create the portable ZIP.' }
+          if (-not (Test-Path artifacts/CD-Ripper-Setup.msi)) { throw 'Installer build failed or MSI is missing. Review the WiX errors above.' }
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CD-Ripper-build-log
+          path: build.log
+          if-no-files-found: warn
       - name: Upload portable zip and installer
         if: success()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: CD-Ripper
           path: |
             artifacts/CD-Ripper-portable.zip
             artifacts/CD-Ripper-Setup.msi
-          if-no-files-found: warn
+          if-no-files-found: error
