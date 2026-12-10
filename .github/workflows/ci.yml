@@ -25,20 +25,44 @@ jobs:
       - name: Build, test, and package single EXE
         shell: pwsh
         run: |
-          & ./Build-Distributable.ps1 *>&1 | Tee-Object -FilePath build.log
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Test-Path artifacts/CD-Ripper-Setup.exe)) { throw 'Single EXE installer missing.' }
-      - name: Upload build log on failure
+          try {
+            & ./Build-Distributable.ps1 *>&1 | Tee-Object -FilePath build.log
+            if (-not (Test-Path artifacts/CD-Ripper-Setup.exe)) { throw 'Single EXE installer missing.' }
+            if ((Get-Item artifacts/CD-Ripper-Setup.exe).Length -lt 1MB) { throw 'Installer is unexpectedly small.' }
+          } catch {
+            $_ | Out-String | Tee-Object -FilePath build.log -Append
+            throw
+          }
+      - name: Smoke test MSI install and uninstall
+        shell: pwsh
+        run: |
+          $msi = (Resolve-Path 'artifacts/CD-Ripper-Setup.msi').Path
+          $installLog = Join-Path $env:RUNNER_TEMP 'install.log'
+          $uninstallLog = Join-Path $env:RUNNER_TEMP 'uninstall.log'
+          $p = Start-Process msiexec.exe -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart', '/L*v', "`"$installLog`"") -Wait -PassThru
+          if ($p.ExitCode -notin @(0,3010)) { throw "MSI install failed: $($p.ExitCode)" }
+          try {
+            $app = Join-Path ${env:ProgramFiles} 'CD Ripper\CDRipper.exe'
+            if (-not (Test-Path $app)) { throw "Installed application missing: $app" }
+          } finally {
+            $p = Start-Process msiexec.exe -ArgumentList @('/x', "`"$msi`"", '/qn', '/norestart', '/L*v', "`"$uninstallLog`"") -Wait -PassThru
+            if ($p.ExitCode -notin @(0,3010)) { throw "MSI uninstall failed: $($p.ExitCode)" }
+          }
+      - name: Upload diagnostics on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: CD-Ripper-build-log
-          path: build.log
+          path: |
+            build.log
+            ${{ runner.temp }}/install.log
+            ${{ runner.temp }}/uninstall.log
           if-no-files-found: warn
-      - name: Upload single-file installer
+      - name: Upload tested installer
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: CD-Ripper-EXE
           path: artifacts/CD-Ripper-Setup.exe
           if-no-files-found: error
+          retention-days: 30
