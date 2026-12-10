@@ -1,0 +1,71 @@
+name: Publish release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Version tag to release (e.g. v2.1.1); must already exist'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve release tag
+        id: version
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TAG_INPUT: ${{ inputs.tag }}
+          GIT_REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = if ($env:EVENT_NAME -eq 'workflow_dispatch') { $env:TAG_INPUT } else { $env:GIT_REF_NAME }
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.-]+)?$') { throw "Invalid version tag: $tag" }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.version.outputs.tag }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Build and test installer
+        shell: pwsh
+        run: |
+          & ./Build-Distributable.ps1 *>&1 | Tee-Object -FilePath build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = 'artifacts/CD-Ripper-Setup.exe'
+          if (-not (Test-Path $exe)) { throw 'Installer EXE was not created.' }
+          if ((Get-Item $exe).Length -lt 1MB) { throw 'Installer EXE appears unexpectedly small.' }
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-build-log
+          path: build.log
+          if-no-files-found: warn
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $exe = 'artifacts/CD-Ripper-Setup.exe'
+          if (-not (Test-Path $exe)) { throw 'Installer missing; refusing to publish.' }
+          gh release view $env:RELEASE_TAG --repo $env:GH_REPO *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:RELEASE_TAG $exe --clobber --repo $env:GH_REPO
+          } else {
+            gh release create $env:RELEASE_TAG $exe --repo $env:GH_REPO --title "CD Ripper $env:RELEASE_TAG" --generate-notes --verify-tag
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub Release publication failed.' }
