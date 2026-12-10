@@ -1,4 +1,5 @@
 <Project Sdk="WixToolset.Sdk/7.0.1">
+  <!-- Kept in its own folder so it does not share obj/ with the MSI project. -->
   <PropertyGroup>
     <OutputType>Bundle</OutputType>
     <OutputName>CD-Ripper-Setup</OutputName>
@@ -6,7 +7,8 @@
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <ProductVersion Condition="'$(ProductVersion)' == ''">2.1.0</ProductVersion>
     <MsiPath Condition="'$(MsiPath)' == ''">$(MSBuildThisFileDirectory)..\artifacts\CD-Ripper-Setup.msi</MsiPath>
-    <DefineConstants>ProductVersion=$(ProductVersion);MsiPath=$(MsiPath)</DefineConstants>
+    <IconPath>$(MSBuildThisFileDirectory)..\src\CDRipper.App\Assets\app.ico</IconPath>
+    <DefineConstants>ProductVersion=$(ProductVersion);MsiPath=$(MsiPath);IconPath=$(IconPath)</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Bundle.wxs" />
