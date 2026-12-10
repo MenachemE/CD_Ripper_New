@@ -1,10 +1,9 @@
-<Wix xmlns="http://<scrubbed-url-domain>/schemas/v4/wxs">
+<Wix xmlns="<scrubbed-url-domain>">
   <Package Name="CD Ripper" Manufacturer="CD Ripper Contributors" Version="$(var.ProductVersion)" UpgradeCode="6F1C9E2A-4B7D-4E21-9C3A-8D5B2F0A7E14" Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="A newer version of CD Ripper is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
     <Icon Id="AppIcon.ico" SourceFile="$(var.AppPublishDir)Assets\app.ico" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
-    <Property Id="ARPURLINFOABOUT" Value="https://<scrubbed-url-domain>/MenachemTC/CD_Ripper_New" />
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="CD Ripper" />
     </StandardDirectory>
