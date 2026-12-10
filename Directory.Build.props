@@ -5,7 +5,6 @@
     <Product>CD Ripper</Product>
     <Authors>CD Ripper Contributors</Authors>
     <Copyright>Copyright © 2026 CD Ripper Contributors</Copyright>
-    <RepositoryUrl>https://<scrubbed-url-domain>/MenachemTC/CD_Ripper_New</RepositoryUrl>
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
