@@ -1,39 +1,25 @@
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package
-      Name="CD Ripper"
-      Manufacturer="CD Ripper Contributors"
-      Version="$(var.ProductVersion)"
-      UpgradeCode="6F1C9E2A-4B7D-4E21-9C3A-8D5B2F0A7E14"
-      Scope="perMachine">
-
+<Wix xmlns="&#104;&#116;&#116;&#112;&#58;&#47;&#47;&#119;&#105;&#120;&#116;&#111;&#111;&#108;&#115;&#101;&#116;&#46;&#111;&#114;&#103;&#47;&#115;&#99;&#104;&#101;&#109;&#97;&#115;&#47;&#118;&#52;&#47;&#119;&#120;&#115;">
+  <Package Name="CD Ripper" Manufacturer="CD Ripper Contributors" Version="$(var.ProductVersion)" UpgradeCode="6F1C9E2A-4B7D-4E21-9C3A-8D5B2F0A7E14" Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="A newer version of CD Ripper is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
-
     <Icon Id="AppIcon.ico" SourceFile="$(var.AppPublishDir)Assets\app.ico" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
-    <Property Id="ARPURLINFOABOUT" Value="https://github.com/MenachemE/CD-Ripper" />
-
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="CD Ripper" />
     </StandardDirectory>
-
     <Feature Id="Main" Title="CD Ripper" Level="1">
       <ComponentGroupRef Id="AppFiles" />
       <ComponentRef Id="StartMenuShortcut" />
     </Feature>
-
     <StandardDirectory Id="ProgramMenuFolder">
       <Component Id="StartMenuShortcut">
-        <Shortcut Id="AppShortcut" Name="CD Ripper" Description="Rip, verify and tag audio CDs"
-                  Target="[INSTALLFOLDER]CDRipper.exe" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon.ico" />
+        <Shortcut Id="AppShortcut" Name="CD Ripper" Description="Rip, verify and tag audio CDs" Target="[INSTALLFOLDER]CDRipper.exe" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon.ico" />
         <RegistryValue Root="HKLM" Key="Software\CD Ripper" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </StandardDirectory>
   </Package>
-
   <Fragment>
     <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
-      <!-- Harvests the whole self-contained publish folder (app, .NET runtime, Windows App SDK, FLAC). -->
       <Files Include="$(var.AppPublishDir)**" />
     </ComponentGroup>
   </Fragment>

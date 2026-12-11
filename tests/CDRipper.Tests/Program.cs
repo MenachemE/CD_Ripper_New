@@ -130,6 +130,25 @@ Test("2.0 settings keep a deliberately empty destination", () =>
     SettingsStore.Migrate(settings);
     Equal(DestinationKinds.None, settings.DestinationKind);
 });
+Test("older settings switch to MP3 and quick ripping once", () =>
+{
+    var old = new AppSettings { SettingsVersion = 3, OutputFormat = OutputFormats.Flac, SecureMode = true };
+    SettingsStore.Migrate(old);
+    Equal(OutputFormats.Mp3, old.OutputFormat);
+    True(!old.SecureMode, "secure mode should be off after the migration");
+    Equal(AppSettings.CurrentVersion, old.SettingsVersion);
+    var current = new AppSettings { SettingsVersion = AppSettings.CurrentVersion, OutputFormat = OutputFormats.Flac, SecureMode = true };
+    SettingsStore.Migrate(current);
+    Equal(OutputFormats.Flac, current.OutputFormat);
+    True(current.SecureMode, "choices made after the migration must be kept");
+});
+Test("new installs default to MP3 and quick ripping", () =>
+{
+    var settings = new AppSettings();
+    Equal(OutputFormats.Mp3, settings.OutputFormat);
+    True(!settings.SecureMode, "quick ripping expected");
+    Equal(192, settings.Mp3BitRate);
+});
 
 // ---- AI ----
 Test("fenced AI JSON is parsed", () =>
@@ -280,6 +299,309 @@ Test("READ CD request asks for CD-DA with C2 pointers", () =>
     Equal((byte)0x12, request[45]);
 });
 
+// ---- MP3 / data discs ----
+Test("a data disc error is recognised so MP3 discs can be copied instead", () =>
+{
+    var error = Throws<InvalidDataException>(() => CdDriveService.ParseToc(BuildToc(1, 1, (4, 1, 0), (4, 0xAA, 1000)), 4 + 2 * 8, "D:"));
+    True(DataDiscService.IsDataDiscError(error), error.Message);
+    True(!DataDiscService.IsDataDiscError(new InvalidDataException("This disc has no tracks.")), "other disc errors must not be treated as data discs");
+    True(!DataDiscService.IsDataDiscError(new InvalidOperationException("This is a data disc")), "only table-of-contents errors count");
+});
+Test("music files are found on a data disc and other files are ignored", () =>
+{
+    var disc = TempDir();
+    Directory.CreateDirectory(Path.Combine(disc, "Rock"));
+    File.WriteAllText(Path.Combine(disc, "02 - Two.MP3"), "b");
+    File.WriteAllText(Path.Combine(disc, "Rock", "01 - One.mp3"), "a");
+    File.WriteAllText(Path.Combine(disc, "readme.txt"), "x");
+    File.WriteAllText(Path.Combine(disc, "cover.jpg"), "x");
+    var files = DataDiscService.ScanFolder(disc, CancellationToken.None);
+    Equal(2, files.Count);
+    Equal("02 - Two.MP3", files[0].RelativePath);
+    Equal(Path.Combine("Rock", "01 - One.mp3"), files[1].RelativePath);
+    Equal(2L, files.Sum(f => f.Length));
+});
+Test("a folder with no music files gives an empty list", () =>
+{
+    var disc = TempDir();
+    File.WriteAllText(Path.Combine(disc, "setup.exe"), "x");
+    File.WriteAllText(Path.Combine(disc, "notes.txt"), "x");
+    Equal(0, DataDiscService.ScanFolder(disc, CancellationToken.None).Count);
+});
+Test("MP3 disc files are copied to the library with their folders kept", () =>
+{
+    var disc = TempDir();
+    Directory.CreateDirectory(Path.Combine(disc, "Rock"));
+    File.WriteAllText(Path.Combine(disc, "Rock", "01 - One.mp3"), "audio-one");
+    File.WriteAllText(Path.Combine(disc, "02 - Two.mp3"), "audio-two");
+    File.WriteAllText(Path.Combine(disc, "readme.txt"), "not music");
+    var found = DataDiscService.ScanFolder(disc, CancellationToken.None);
+    var library = TempDir();
+    var settings = new AppSettings { DestinationKind = DestinationKinds.Folder, DestinationFolder = library };
+    var album = new AlbumMetadata { Artist = "MP3 Discs", Album = "Road Trip" };
+    var final = new ExportService().ExportFilesAsync(found, album, settings, null, CancellationToken.None).GetAwaiter().GetResult();
+    Equal(Path.Combine(library, "MP3 Discs", "Road Trip"), final);
+    Equal("audio-one", File.ReadAllText(Path.Combine(final, "Rock", "01 - One.mp3")));
+    Equal("audio-two", File.ReadAllText(Path.Combine(final, "02 - Two.mp3")));
+    True(!File.Exists(Path.Combine(final, "readme.txt")), "non-music file was copied");
+    True(!Directory.EnumerateDirectories(Path.Combine(library, "MP3 Discs"), ".partial-*").Any(), "partial folder left behind");
+    var second = new ExportService().ExportFilesAsync(found, album, settings, null, CancellationToken.None).GetAwaiter().GetResult();
+    Equal(Path.Combine(library, "MP3 Discs", "Road Trip (2)"), second);
+});
+Test("MP3 disc files go to the local music folder when no library is set", () =>
+{
+    var disc = TempDir();
+    File.WriteAllText(Path.Combine(disc, "Song.mp3"), "song");
+    var staging = TempDir();
+    var settings = new AppSettings { DestinationKind = DestinationKinds.None, LocalStagingFolder = staging };
+    var found = DataDiscService.ScanFolder(disc, CancellationToken.None);
+    var final = new ExportService().ExportFilesAsync(found, new AlbumMetadata { Artist = "MP3 Discs", Album = "Disc" }, settings, null, CancellationToken.None).GetAwaiter().GetResult();
+    Equal(Path.Combine(staging, "MP3 Discs", "Disc"), final);
+    True(File.Exists(Path.Combine(final, "Song.mp3")), "song not copied");
+});
+
+// ---- Scratched discs and speed ----
+byte[] RipToBytes(FakeDisc disc, DiscTrack track, int leadOut, RipOptions options, RipStats stats)
+{
+    var path = Path.Combine(TempDir(), "track.wav");
+    TrackRipper.RipTrack(disc, leadOut, track, options, stats, path, 1, 1, null, CancellationToken.None);
+    return File.ReadAllBytes(path)[WaveFile.HeaderBytes..];
+}
+byte[] ExpectedAudio(int startSector, int sectors, int offsetSamples, int leadOut)
+{
+    var result = new byte[sectors * FakeDisc.SectorSize];
+    var start = (long)startSector * FakeDisc.SectorSize + (long)offsetSamples * 4;
+    for (var i = 0; i < result.Length; i++)
+    {
+        var position = start + i;
+        if (position < 0) continue;
+        var sector = (int)(position / FakeDisc.SectorSize);
+        if (sector >= leadOut) continue;
+        result[i] = FakeDisc.ByteAt(sector, (int)(position % FakeDisc.SectorSize));
+    }
+    return result;
+}
+DiscTrack OneTrack(int start, int end, int number = 1) => new() { Number = number, StartLba = start, EndLba = end };
+
+Test("a clean quick rip reads every sector once and matches the disc", () =>
+{
+    var disc = new FakeDisc();
+    var stats = new RipStats();
+    var body = RipToBytes(disc, OneTrack(0, 100), 100, new RipOptions(0, false), stats);
+    True(body.AsSpan().SequenceEqual(ExpectedAudio(0, 100, 0, 100)), "audio does not match the disc");
+    Equal(100, disc.SectorsRead);
+    Equal(0, disc.BustCalls);
+    Equal(0, stats.TotalUnreadableSectors);
+});
+Test("a clean secure rip reads twice in order and flushes the cache once per track", () =>
+{
+    var disc = new FakeDisc();
+    var stats = new RipStats();
+    var body = RipToBytes(disc, OneTrack(0, 100), 100, new RipOptions(0, true), stats);
+    True(body.AsSpan().SequenceEqual(ExpectedAudio(0, 100, 0, 100)), "audio does not match the disc");
+    Equal(200, disc.SectorsRead);
+    Equal(1, disc.BustCalls);
+    Equal(0, stats.TotalSuspectSectors);
+    Equal(0, stats.TotalUnreadableSectors);
+});
+Test("read offset shifts the audio and pads the ends with silence", () =>
+{
+    foreach (var secure in new[] { false, true })
+    foreach (var offset in new[] { 100, -100 })
+    {
+        var body = RipToBytes(new FakeDisc(), OneTrack(0, 40), 40, new RipOptions(offset, secure), new RipStats());
+        True(body.AsSpan().SequenceEqual(ExpectedAudio(0, 40, offset, 40)), $"offset {offset} (secure {secure}) audio does not match");
+    }
+});
+Test("a scratch is replaced by silence and the rest of the track survives", () =>
+{
+    foreach (var secure in new[] { false, true })
+    {
+        var disc = new FakeDisc();
+        for (var s = 30; s < 40; s++) disc.BadSectors.Add(s);
+        var stats = new RipStats();
+        var body = RipToBytes(disc, OneTrack(0, 100), 100, new RipOptions(0, secure), stats);
+        Equal(100 * FakeDisc.SectorSize, body.Length);
+        var expected = ExpectedAudio(0, 100, 0, 100);
+        var silent = 0;
+        for (var s = 0; s < 100; s++)
+        {
+            var got = body.AsSpan(s * FakeDisc.SectorSize, FakeDisc.SectorSize);
+            if (got.IndexOfAnyExcept((byte)0) < 0)
+            {
+                silent++;
+                continue;
+            }
+            True(got.SequenceEqual(expected.AsSpan(s * FakeDisc.SectorSize, FakeDisc.SectorSize)), $"sector {s} was damaged (secure {secure})");
+        }
+        for (var s = 30; s < 40; s++)
+            True(body.AsSpan(s * FakeDisc.SectorSize, FakeDisc.SectorSize).IndexOfAnyExcept((byte)0) < 0, $"unreadable sector {s} was not silent");
+        True(silent >= 10 && silent <= 30, $"{silent} sectors were silenced for a 10 sector scratch");
+        Equal(silent, stats.UnreadableSectorsByTrack[1]);
+        Equal(0, stats.TotalSuspectSectors);
+    }
+});
+Test("a drive that stops responding ends the rip with a clear error instead of hanging", () =>
+{
+    var disc = new FakeDisc { AllBad = true };
+    var stats = new RipStats();
+    var gaveUp = false;
+    for (var t = 1; t <= 6 && !gaveUp; t++)
+    {
+        try { RipToBytes(disc, OneTrack((t - 1) * 5000, t * 5000, t), 30000, new RipOptions(0, false), stats); }
+        catch (IOException ex)
+        {
+            gaveUp = true;
+            True(ex.Message.Contains("stopped"), ex.Message);
+        }
+    }
+    True(gaveUp, "the rip never gave up");
+});
+Test("secure mode votes out a glitch that appears in only one read", () =>
+{
+    var disc = new FakeDisc { Tamper = (lba, number, data) => { if (lba == 40 && number == 1) data[10] ^= 0xFF; return data; } };
+    var stats = new RipStats();
+    var body = RipToBytes(disc, OneTrack(0, 100), 100, new RipOptions(0, true), stats);
+    True(body.AsSpan().SequenceEqual(ExpectedAudio(0, 100, 0, 100)), "the glitch was kept");
+    Equal(1, stats.RereadBlocks);
+    Equal(0, stats.TotalSuspectSectors);
+});
+Test("a glitch that never repeats is flagged as suspect, not silently accepted", () =>
+{
+    var disc = new FakeDisc { Tamper = (lba, number, data) => { if (lba == 40) data[0] ^= (byte)number; return data; } };
+    var stats = new RipStats();
+    RipToBytes(disc, OneTrack(0, 100), 100, new RipOptions(0, true), stats);
+    Equal(1, stats.RereadBlocks);
+    Equal(20, stats.SuspectSectorsByTrack[1]);
+});
+Test("recovered percentage rounds down and never claims 100 for a damaged track", () =>
+{
+    Equal(100, RipPipeline.RecoveredPercent(0, 1000));
+    Equal(99, RipPipeline.RecoveredPercent(1, 1000));
+    Equal(50, RipPipeline.RecoveredPercent(500, 1000));
+    Equal(0, RipPipeline.RecoveredPercent(1000, 1000));
+    Equal(0, RipPipeline.RecoveredPercent(5000, 1000));
+});
+Test("only damaged tracks get a damage note", () =>
+{
+    var stats = new RipStats();
+    stats.UnreadableSectorsByTrack[2] = 7500;
+    var notes = RipPipeline.BuildDamageNotes(twoTrackDisc, stats);
+    Equal(1, notes.Count);
+    Equal("(50% recovered)", notes[2]);
+});
+Test("per-track verification text mentions recovered percentage for damaged tracks", () =>
+{
+    var stats = new RipStats();
+    stats.UnreadableSectorsByTrack[1] = 1500;
+    var map = RipPipeline.BuildTrackVerification(twoTrackDisc, null, stats, secureMode: true);
+    True(map[1].Contains("90% recovered"), map[1]);
+    True(!map[1].Contains("Secure read OK"), map[1]);
+    Equal("Secure read OK", map[2]);
+});
+
+// ---- Album cover search ----
+string ItunesJson(params (string Artist, string Album, int Tracks, string Art)[] items) =>
+    JsonSerializer.Serialize(new
+    {
+        resultCount = items.Length,
+        results = items.Select(i => new { wrapperType = "collection", artistName = i.Artist, collectionName = i.Album, trackCount = i.Tracks, artworkUrl100 = i.Art }).ToArray(),
+    });
+Test("iTunes results are read and the artwork is requested in full size", () =>
+{
+    var art = WebAddress.Https("is1-ssl.mzstatic.com/image/thumb/Music/ab/cd/source/100x100bb.jpg");
+    using var doc = JsonDocument.Parse(ItunesJson(("Miles Davis", "Kind of Blue (Legacy Edition)", 9, art), ("No Art Band", "No Art", 3, "")));
+    var found = CoverArtService.ParseItunes(doc.RootElement);
+    Equal(1, found.Count);
+    Equal("Miles Davis", found[0].Artist);
+    Equal("Kind of Blue (Legacy Edition)", found[0].Album);
+    Equal(9, found[0].TrackCount);
+    True(found[0].ImageUrl.EndsWith("/1000x1000bb.jpg", StringComparison.Ordinal), found[0].ImageUrl);
+});
+Test("Deezer results are read and entries without artwork are dropped", () =>
+{
+    var cover = WebAddress.Https("e-cdns-images.dzcdn.net/images/cover/abc/1000x1000-000000-80-0-0.jpg");
+    var json = JsonSerializer.Serialize(new
+    {
+        data = new[]
+        {
+            new { title = "Kind of Blue", nb_tracks = 9, cover_xl = cover, artist = new { name = "Miles Davis" } },
+            new { title = "No Art", nb_tracks = 1, cover_xl = "", artist = new { name = "Someone" } },
+        },
+    });
+    using var doc = JsonDocument.Parse(json);
+    var found = CoverArtService.ParseDeezer(doc.RootElement);
+    Equal(1, found.Count);
+    Equal("Miles Davis", found[0].Artist);
+    Equal("Deezer", found[0].Source);
+    Equal(cover, found[0].ImageUrl);
+});
+Test("only covers whose artist and album both match are accepted, best match first", () =>
+{
+    var candidates = new List<CoverCandidate>
+    {
+        new("Miles Davis", "Kind of Blue - Live", 12, "live", "iTunes"),
+        new("Miles Davis", "Kind of Blue (Legacy Edition)", 9, "legacy", "iTunes"),
+        new("Someone Else", "Kind of Blue", 9, "other-artist", "iTunes"),
+        new("Miles Davis", "Sketches of Spain", 6, "other-album", "iTunes"),
+    };
+    var ranked = CoverArtService.Rank(candidates, "Miles Davis", "Kind of Blue", 9);
+    Equal(2, ranked.Count);
+    Equal("legacy", ranked[0].ImageUrl);
+    Equal("live", ranked[1].ImageUrl);
+});
+Test("a short album name does not match a much longer one that merely contains it", () =>
+{
+    var candidates = new List<CoverCandidate> { new("Artist", "Live at Wembley Stadium 1986", 20, "x", "iTunes") };
+    Equal(0, CoverArtService.Rank(candidates, "Artist", "Live", 20).Count);
+});
+Test("Hebrew artist and album names match, ignoring an English name in brackets", () =>
+{
+    var candidates = new List<CoverCandidate>
+    {
+        new("אברהם פריד (Avraham Fried)", "אני מאמין", 10, "hebrew", "Deezer"),
+        new("אברהם פריד", "אלבום אחר", 10, "other", "Deezer"),
+    };
+    var ranked = CoverArtService.Rank(candidates, "אברהם פריד", "אני מאמין", 10);
+    Equal(1, ranked.Count);
+    Equal("hebrew", ranked[0].ImageUrl);
+});
+Test("names are compared without case, punctuation or bracketed edition text", () =>
+{
+    Equal("kindofblue", CoverArtService.Normalize("Kind of Blue (Legacy Edition)"));
+    Equal("simonandgarfunkel", CoverArtService.Normalize("Simon & Garfunkel"));
+    Equal("simonandgarfunkel", CoverArtService.Normalize("SIMON AND GARFUNKEL"));
+    Equal("deluxe", CoverArtService.Normalize("(Deluxe)"));
+});
+Test("only the catalogues' own secure image servers are downloaded from", () =>
+{
+    True(CoverArtService.IsAllowedImageHost(WebAddress.Https("is1-ssl.mzstatic.com/image/a.jpg")), "mzstatic should be allowed");
+    True(CoverArtService.IsAllowedImageHost(WebAddress.Https("e-cdns-images.dzcdn.net/a.jpg")), "dzcdn should be allowed");
+    True(!CoverArtService.IsAllowedImageHost(WebAddress.Http("is1-ssl.mzstatic.com/a.jpg")), "plain http was accepted");
+    True(!CoverArtService.IsAllowedImageHost(WebAddress.Https("mzstatic.com.evil.example/a.jpg")), "look-alike host was accepted");
+    True(!CoverArtService.IsAllowedImageHost(WebAddress.Https("example.com/a.jpg")), "unknown host was accepted");
+    True(!CoverArtService.IsAllowedImageHost("not a url"), "garbage was accepted");
+});
+Test("only real JPEG and PNG images are accepted as covers", () =>
+{
+    Equal(".jpg", CoverArtService.ImageExtension(new byte[] { 0xFF, 0xD8, 0xFF, 0xE0, 0x00 }));
+    Equal(".png", CoverArtService.ImageExtension(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }));
+    Equal(null, CoverArtService.ImageExtension(Encoding.ASCII.GetBytes("<html>sorry</html>")));
+    Equal(null, CoverArtService.ImageExtension(new byte[] { 0xFF, 0xD8 }));
+});
+Test("a cover that was already downloaded is reused without asking the internet", () =>
+{
+    var folder = TempDir();
+    var bytes = new byte[6000];
+    bytes[0] = 0xFF; bytes[1] = 0xD8; bytes[2] = 0xFF;
+    var saved = Path.Combine(folder, CoverArtService.CacheKey("Miles Davis", "Kind of Blue") + ".jpg");
+    File.WriteAllBytes(saved, bytes);
+    var found = new CoverArtService().FindAsync("  miles davis ", "KIND OF BLUE (Deluxe)", 9, folder, CancellationToken.None).GetAwaiter().GetResult();
+    Equal(saved, found);
+    Equal(null, new CoverArtService().FindAsync("", "Album", 1, folder, CancellationToken.None).GetAwaiter().GetResult());
+    Equal(null, new CoverArtService().FindAsync("Artist", "   ", 1, folder, CancellationToken.None).GetAwaiter().GetResult());
+});
+
 // ---- AccurateRip & offset detection ----
 Test("AccurateRip disc IDs", () =>
 {
@@ -349,8 +671,8 @@ Test("per-track verification text", () =>
     var stats = new RipStats();
     stats.SuspectSectorsByTrack[2] = 3;
     var map = RipPipeline.BuildTrackVerification(twoTrackDisc, ar, stats, secureMode: true);
-    Equal("✓ AccurateRip (12) · Secure read OK", map[1]);
-    Equal("✗ No AccurateRip match · ⚠ 3 suspect sectors", map[2]);
+    Equal("\u2713 AccurateRip (12) \u00b7 Secure read OK", map[1]);
+    Equal("\u2717 No AccurateRip match \u00b7 \u26a0 3 suspect sectors", map[2]);
 });
 Test("silence detection", () =>
 {
@@ -392,8 +714,35 @@ Test("FLAC arguments carry tags and cover", () =>
     var args = EncoderService.FlacArgs(album, new TrackMetadata { Number = 1, Title = "T" }, 9, "c.jpg", "in.wav", "out.flac");
     True(args.Contains("--verify") && args.Contains("--tag=TITLE=T") && args.Contains("--tag=MUSICBRAINZ_ALBUMID=rel") && args.Contains("--picture=c.jpg"), string.Join(' ', args));
 });
-Test("MP3 without an encoder path gives clear guidance", () =>
-    True(Throws<FileNotFoundException>(() => EncoderService.ResolveEncoder(OutputFormats.Mp3, new AppSettings())).Message.Contains("lame"), "message"));
+Test("MP3 needs no extra encoder: the built-in one is used unless lame.exe is chosen", () =>
+{
+    True(EncoderService.ResolveEncoder(OutputFormats.Mp3, new AppSettings()) is null, "the built-in encoder should be used");
+    Throws<FileNotFoundException>(() => EncoderService.ResolveEncoder(OutputFormats.Opus, new AppSettings()));
+});
+Test("the built-in MP3 encoder writes a tagged MP3 file", () =>
+{
+    var dir = TempDir();
+    var wav = Path.Combine(dir, "tone.wav");
+    const int frames = 44100;
+    using (var stream = File.Create(wav))
+    {
+        WaveFile.WriteHeader(stream, frames * 4);
+        var pcm = new byte[frames * 4];
+        for (var i = 0; i < frames; i++)
+        {
+            var value = (short)(Math.Sin(i * 2 * Math.PI * 440 / 44100) * 8000);
+            BitConverter.TryWriteBytes(pcm.AsSpan(i * 4, 2), value);
+            BitConverter.TryWriteBytes(pcm.AsSpan(i * 4 + 2, 2), value);
+        }
+        stream.Write(pcm);
+    }
+    var album = new AlbumMetadata { Artist = "Artist", Album = "Album", Date = "1999" };
+    var files = new EncoderService().EncodeAsync([wav], album, dir, new AppSettings { OutputFormat = OutputFormats.Mp3 }, null, CancellationToken.None).GetAwaiter().GetResult();
+    Equal(".mp3", Path.GetExtension(files[0]));
+    var bytes = File.ReadAllBytes(files[0]);
+    True(bytes.Length > 4000, $"the MP3 is only {bytes.Length} bytes");
+    Equal("ID3", Encoding.ASCII.GetString(bytes, 0, 3));
+});
 Test("WAV output copies tracks with template names", () =>
 {
     var dir = TempDir();
@@ -401,6 +750,15 @@ Test("WAV output copies tracks with template names", () =>
     var album = new AlbumMetadata { Artist = "A", Album = "B", Tracks = new([new TrackMetadata { Number = 1, Title = "First" }]) };
     var files = new EncoderService().EncodeAsync([wav], album, dir, new AppSettings { OutputFormat = OutputFormats.Wav }, null, CancellationToken.None).GetAwaiter().GetResult();
     Equal("01 - First.wav", Path.GetFileName(files[0]));
+});
+Test("a damaged track gets its recovered percentage in the file name", () =>
+{
+    var dir = TempDir();
+    var wav = WriteSamples(1, 2, 3, 4);
+    var album = new AlbumMetadata { Artist = "A", Album = "B", Tracks = new([new TrackMetadata { Number = 1, Title = "First" }]) };
+    var notes = new Dictionary<int, string> { [1] = "(87% recovered)" };
+    var files = new EncoderService().EncodeAsync([wav], album, dir, new AppSettings { OutputFormat = OutputFormats.Wav }, null, CancellationToken.None, notes).GetAwaiter().GetResult();
+    Equal("01 - First (87% recovered).wav", Path.GetFileName(files[0]));
 });
 Test("cue sheet puts the hidden track in track 1's pregap", () =>
 {

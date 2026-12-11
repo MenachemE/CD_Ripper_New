@@ -20,43 +20,106 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-    env:
-      CI: "true"
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-dotnet@v6
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
         with:
           global-json-file: global.json
-
-      - name: Build, test, publish and package
+      - name: Build, test, and package single EXE
         shell: pwsh
         run: |
-          ./Build.ps1 -AcceptWixEula 2>&1 | Tee-Object -FilePath build.log
-          exit $LASTEXITCODE
-
+          try {
+            & ./Build-Distributable.ps1 *>&1 | Tee-Object -FilePath build.log
+            if (-not (Test-Path artifacts/CD-Ripper-Setup.exe)) { throw 'Single EXE installer missing.' }
+            if ((Get-Item artifacts/CD-Ripper-Setup.exe).Length -lt 1MB) { throw 'Installer is unexpectedly small.' }
+          } catch {
+            $_ | Out-String | Tee-Object -FilePath build.log -Append
+            throw
+          }
+      - name: Smoke test MSI install and uninstall
+        shell: pwsh
+        run: |
+          $msi = (Resolve-Path 'artifacts/CD-Ripper-Setup.msi').Path
+          $installLog = Join-Path $env:RUNNER_TEMP 'install.log'
+          $uninstallLog = Join-Path $env:RUNNER_TEMP 'uninstall.log'
+          $p = Start-Process msiexec.exe -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart', '/L*v', "`"$installLog`"") -Wait -PassThru
+          if ($p.ExitCode -notin @(0,3010)) { throw "MSI install failed: $($p.ExitCode)" }
+          try {
+            $app = Join-Path ${env:ProgramFiles} 'CD Ripper\CDRipper.exe'
+            if (-not (Test-Path $app)) { throw "Installed application missing: $app" }
+            $flac = Join-Path ${env:ProgramFiles} 'CD Ripper\tools\flac.exe'
+            if (-not (Test-Path $flac)) { throw "Bundled FLAC encoder missing: $flac" }
+          } finally {
+            $p = Start-Process msiexec.exe -ArgumentList @('/x', "`"$msi`"", '/qn', '/norestart', '/L*v', "`"$uninstallLog`"") -Wait -PassThru
+            if ($p.ExitCode -notin @(0,3010)) { throw "MSI uninstall failed: $($p.ExitCode)" }
+          }
       - name: Report failure on the pull request
         if: failure() && github.event_name == 'pull_request'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_ID: ${{ github.run_id }}
         run: |
-          $lines = @()
+          $fence = [string]::new([char]96, 3)
+          $errors = @()
+          $tail = @()
           if (Test-Path build.log) {
-            $lines = Get-Content build.log | Where-Object { $_ -match '(error|FAIL|BUILD FAILED|Unhandled)' -and $_ -notmatch 'warning' } | Select-Object -Unique -First 60
+            $errors = Get-Content build.log | Where-Object { $_ -match '(error|FAIL|BUILD FAILED|Unhandled|Exception|WIX[0-9]|MSB[0-9])' } | Select-Object -Unique -First 30
+            $tail = Get-Content build.log -Tail 25
           }
-          if ($lines.Count -eq 0) { $lines = @('No error lines captured; see the workflow log.') }
-          $fence = '```'
-          $body = "### CI failure (run ${{ github.run_id }})`n$fence`n" + ($lines -join "`n") + "`n$fence"
-          Set-Content -Path comment.md -Value $body
-          gh pr comment ${{ github.event.pull_request.number }} --repo ${{ github.repository }} --body-file comment.md
-
-      - name: Upload portable zip and installer
-        if: success()
-        uses: actions/upload-artifact@v7
+          if ($errors.Count -eq 0) { $errors = @('No error lines captured; the failure was probably in the MSI smoke test or an earlier step.') }
+          $body = "### CI failure (run $env:RUN_ID)`n`nError lines:`n$fence`n" + ($errors -join "`n") + "`n$fence`n`nLast log lines:`n$fence`n" + ($tail -join "`n") + "`n$fence"
+          Set-Content -Path ci-comment.md -Value $body
+          gh pr comment $env:PR_NUMBER --body-file ci-comment.md
+      - name: Upload diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
         with:
-          name: CD-Ripper
+          name: CD-Ripper-build-log
           path: |
-            artifacts/CD-Ripper-portable.zip
-            artifacts/CD-Ripper-Setup.msi
+            build.log
+            ${{ runner.temp }}/install.log
+            ${{ runner.temp }}/uninstall.log
           if-no-files-found: warn
+      - name: Upload tested installer
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CD-Ripper-EXE
+          path: artifacts/CD-Ripper-Setup.exe
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: CD-Ripper-EXE
+          path: dist
+      - name: Publish a GitHub Release for this version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version=$(grep -oP '(?<=<Version>)[0-9]+\.[0-9]+\.[0-9]+(?=</Version>)' Directory.Build.props)
+          [ -n "$version" ] || { echo 'Could not read Version from Directory.Build.props'; exit 1; }
+          tag="v$version"
+          test -s dist/CD-Ripper-Setup.exe
+          (cd dist && sha256sum CD-Ripper-Setup.exe > SHA256SUMS.txt)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::notice::Release $tag already exists. Increase Version in Directory.Build.props to publish a new release."
+            exit 0
+          fi
+          gh release create "$tag" dist/CD-Ripper-Setup.exe dist/SHA256SUMS.txt --target "$GITHUB_SHA" --title "CD Ripper $tag" --generate-notes
